@@ -1,0 +1,398 @@
+name: Build OpenCode for Termux (aarch64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      opencode_version:
+        description: "OpenCode release tag (e.g. v2.6.7) or 'latest'"
+        default: latest
+        type: string
+      publish_release:
+        description: "Create or update the GitHub Release"
+        default: true
+        type: boolean
+      update_readme:
+        description: "Update README.md (only when publishing)"
+        default: true
+        type: boolean
+  schedule:
+    - cron: "0 * * * *"
+
+concurrency:
+  group: build-termux
+
+permissions:
+  contents: read
+
+env:
+  GH_REPO: ${{ github.repository }}
+  UPSTREAM_REPO: anomalyco/opencode
+  RIPGREP_REPO: BurntSushi/ripgrep
+  ALPINE_MIRROR: https://dl-cdn.alpinelinux.org/alpine
+  TERMUX_PREFIX: /data/data/com.termux/files/usr
+
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+    steps:
+      - name: Resolve upstream release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.opencode_version || 'latest' }}
+        run: |
+          if [[ "$TAG" == latest ]]; then
+            TAG=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name)
+          fi
+
+          SHOULD_BUILD=true
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]] && gh release view "$TAG" >/dev/null 2>&1; then
+            SHOULD_BUILD=false
+            echo "Release ${TAG} already exists; skipping build."
+          fi
+
+          printf 'tag=%s\nshould_build=%s\n' "$TAG" "$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      RELEASE_TITLE: OpenCode ${{ needs.check.outputs.tag }} (Termux aarch64)
+      PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish_release }}
+      UPDATE_README: ${{ github.event_name == 'schedule' || (inputs.publish_release && inputs.update_readme) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve build metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RAW_BASE="https://raw.githubusercontent.com/${UPSTREAM_REPO}/${TAG}"
+
+          # Use the Alpine branch from OpenCode's Dockerfile, else the current stable one.
+          ALPINE_BRANCH=$(curl -fsSL "${RAW_BASE}/packages/cli/Dockerfile" \
+            | grep -oE 'alpine:[0-9]+\.[0-9]+' | head -n 1 | sed 's/alpine:/v/' || true)
+          if [[ -z "$ALPINE_BRANCH" ]]; then
+            ALPINE_VER=$(curl -fsSL "${ALPINE_MIRROR}/latest-stable/releases/aarch64/latest-releases.yaml" \
+              | awk '/^  version:/ { print $2; exit }')
+            ALPINE_BRANCH="v${ALPINE_VER%.*}"
+          fi
+          APK_URL="${ALPINE_MIRROR}/${ALPINE_BRANCH}/main/aarch64"
+
+          mkdir -p work
+          curl -fsSL --retry 3 -o work/APKINDEX.tar.gz "${APK_URL}/APKINDEX.tar.gz"
+          tar --ignore-zeros -xzf work/APKINDEX.tar.gz -C work APKINDEX
+
+          # Match the musl version shipped by that branch.
+          MUSL_VERSION=$(awk '$0 == "P:musl" { f = 1 } f && /^V:/ { print substr($0, 3); exit }' work/APKINDEX)
+          MUSL_VERSION="${MUSL_VERSION%-r*}"
+          [[ -n "$MUSL_VERSION" ]] || { echo "musl not found in Alpine index" >&2; exit 1; }
+
+          # Use the ripgrep version pinned by OpenCode, else the latest release.
+          RIPGREP_VERSION=$(curl -fsSL "${RAW_BASE}/packages/core/src/ripgrep/release.ts" \
+            | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+          if [[ -z "$RIPGREP_VERSION" ]]; then
+            RIPGREP_VERSION=$(gh api "repos/${RIPGREP_REPO}/releases/latest" --jq .tag_name)
+          fi
+
+          echo "musl=${MUSL_VERSION} ripgrep=${RIPGREP_VERSION} alpine=${ALPINE_BRANCH}"
+          {
+            echo "VERSION=${TAG#v}"
+            echo "ALPINE_BRANCH=${ALPINE_BRANCH}"
+            echo "APK_URL=${APK_URL}"
+            echo "MUSL_VERSION=${MUSL_VERSION}"
+            echo "RIPGREP_VERSION=${RIPGREP_VERSION}"
+          } >> "$GITHUB_ENV"
+
+      - name: Cache patched musl loader
+        id: musl_cache
+        uses: actions/cache@v4
+        with:
+          path: work/cache/ld-musl-aarch64.so.1
+          key: musl-termux-loader-${{ env.MUSL_VERSION }}-r1
+
+      - name: Build Termux-patched musl loader
+        if: steps.musl_cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu make
+
+          mkdir -p work/musl-src work/musl-build work/cache
+          curl -fsSL --retry 3 "https://musl.libc.org/releases/musl-${MUSL_VERSION}.tar.gz" \
+            | tar -xz --strip-components=1 -C work/musl-src
+
+          python3 - << 'PY'
+          import os
+          from pathlib import Path
+
+          prefix = os.environ["TERMUX_PREFIX"]
+          root = Path("work/musl-src")
+
+          def patch(path, old, new):
+              text = path.read_text(encoding="utf-8")
+              assert old in text, f"Missing {old!r} in {path}"
+              path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+          # Redirect DNS and hosts lookups to Termux's prefix.
+          net = root / "src/network"
+          patch(net / "resolvconf.c", '"/etc/resolv.conf"', f'"{prefix}/etc/resolv.conf"')
+          for path in net.glob("*.c"):
+              if '"/etc/hosts"' in path.read_text(encoding="utf-8"):
+                  patch(path, '"/etc/hosts"', f'"{prefix}/etc/hosts"')
+
+          # Forward Bun self-reexec subcommands (e.g. "serve") back through the wrapper
+          # because /proc/self/exe points to ld-musl-aarch64.so.1 when invoked directly.
+          needle = 'dprintf(2, "%s: cannot load %s: %s\\n", ldname, argv[0], strerror(errno));'
+          reexec = f'''if (argv[0] && argv[0][0] != '/') {{
+          \t\t\tint n = 0;
+          \t\t\twhile (argv[n] && n < 512) n++;
+          \t\t\tchar *new_argv[514];
+          \t\t\tnew_argv[0] = "{prefix}/bin/opencode";
+          \t\t\tfor (int i = 0; i < n; i++) new_argv[i + 1] = argv[i];
+          \t\t\tnew_argv[n + 1] = 0;
+          \t\t\t__syscall3(SYS_execve, (long)new_argv[0], (long)new_argv, (long)envp);
+          \t\t}}
+          \t\t{needle}'''
+          patch(root / "ldso/dynlink.c", needle, reexec)
+          PY
+
+          cd work/musl-build
+          ../musl-src/configure --target=aarch64-linux-musl --prefix=/usr \
+            --disable-static --enable-wrapper=no \
+            CC=aarch64-linux-gnu-gcc CROSS_COMPILE=aarch64-linux-gnu-
+          make -j"$(nproc)" lib/libc.so
+          strings lib/libc.so | grep -Fx "${TERMUX_PREFIX}/etc/resolv.conf"
+          strings lib/libc.so | grep -Fx "${TERMUX_PREFIX}/bin/opencode"
+          install -m 0755 lib/libc.so ../cache/ld-musl-aarch64.so.1
+
+      - name: Assemble runtime
+        run: |
+          ROOT="work/pkg/${TERMUX_PREFIX#/}"
+          RUNTIME="${ROOT}/lib/opencode-runtime"
+          mkdir -p "${RUNTIME}/bin" work/alpine
+
+          install -m 0755 work/cache/ld-musl-aarch64.so.1 "${RUNTIME}/"
+
+          # fetch_bin URL FILE_NAME DESTINATION
+          fetch_bin() {
+            local dir bin
+            dir=$(mktemp -d)
+            curl -fsSL --retry 3 "$1" | tar -xz -C "$dir"
+            bin=$(find "$dir" -type f -name "$2" -print -quit)
+            [[ -n "$bin" ]] || { echo "$2 binary not found" >&2; exit 1; }
+            install -m 0755 "$bin" "$3"
+          }
+
+          fetch_bin "https://github.com/${UPSTREAM_REPO}/releases/download/${TAG}/opencode-linux-arm64-musl.tar.gz" \
+            opencode "${RUNTIME}/opencode.bin"
+          fetch_bin "https://github.com/${RIPGREP_REPO}/releases/download/${RIPGREP_VERSION}/ripgrep-${RIPGREP_VERSION}-aarch64-unknown-linux-musl.tar.gz" \
+            rg "${RUNTIME}/bin/rg"
+
+          for pkg in libgcc libstdc++ ca-certificates-bundle; do
+            VER=$(awk -v p="P:${pkg}" '$0 == p { f = 1 } f && /^V:/ { print substr($0, 3); exit }' work/APKINDEX)
+            [[ -n "$VER" ]] || { echo "Package ${pkg} not found in Alpine index" >&2; exit 1; }
+            # --ignore-zeros reads past the concatenated gzip tar streams in .apk files.
+            curl -fsSL --retry 3 "${APK_URL}/${pkg}-${VER}.apk" \
+              | tar --ignore-zeros --warning=no-unknown-keyword -xz -C work/alpine
+          done
+
+          install -m 0755 work/alpine/usr/lib/{libgcc_s.so.1,libstdc++.so.6} "${RUNTIME}/"
+          install -m 0644 work/alpine/etc/ssl/certs/ca-certificates.crt "${RUNTIME}/cert.pem"
+
+      - name: Package .deb and .tar.gz
+        run: |
+          ROOT="work/pkg/${TERMUX_PREFIX#/}"
+          DEB_FILE="opencode_${VERSION}_aarch64.deb"
+          TAR_FILE="opencode-${VERSION}-termux-aarch64.tar.gz"
+          mkdir -p work/pkg/DEBIAN "${ROOT}/bin" dist
+
+          cat > "${ROOT}/bin/opencode" << 'EOF'
+          #!@PREFIX@/bin/sh
+          PREFIX="${PREFIX:-@PREFIX@}"
+          RUNTIME_DIR="${PREFIX}/lib/opencode-runtime"
+
+          unset LD_PRELOAD LD_LIBRARY_PATH
+          export PATH="${PATH}:${RUNTIME_DIR}/bin"
+          export TMPDIR="${TMPDIR:-${PREFIX}/tmp}"
+
+          if [ -z "${SSL_CERT_FILE:-}" ]; then
+            SSL_CERT_FILE="${PREFIX}/etc/tls/cert.pem"
+            [ -f "$SSL_CERT_FILE" ] || SSL_CERT_FILE="${RUNTIME_DIR}/cert.pem"
+            export SSL_CERT_FILE
+          fi
+
+          exec "${RUNTIME_DIR}/ld-musl-aarch64.so.1" \
+            --library-path "${RUNTIME_DIR}" \
+            "${RUNTIME_DIR}/opencode.bin" "$@"
+          EOF
+
+          cat > work/pkg/DEBIAN/postinst << 'EOF'
+          #!@PREFIX@/bin/sh
+          PREFIX="${PREFIX:-@PREFIX@}"
+          mkdir -p "${PREFIX}/etc" "${PREFIX}/tmp"
+          if [ ! -s "${PREFIX}/etc/resolv.conf" ]; then
+            printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "${PREFIX}/etc/resolv.conf"
+          fi
+          EOF
+
+          sed -i "s|@PREFIX@|${TERMUX_PREFIX}|g" "${ROOT}/bin/opencode" work/pkg/DEBIAN/postinst
+          chmod 0755 "${ROOT}/bin/opencode" work/pkg/DEBIAN/postinst
+
+          cat > work/pkg/DEBIAN/control << EOF
+          Package: opencode
+          Version: ${VERSION}
+          Architecture: aarch64
+          Maintainer: ${GITHUB_ACTOR}
+          Description: Self-contained OpenCode CLI for Termux (aarch64)
+          EOF
+
+          dpkg-deb --build --root-owner-group work/pkg "dist/${DEB_FILE}"
+          dpkg-deb --info "dist/${DEB_FILE}"
+          cp "dist/${DEB_FILE}" dist/opencode-latest-aarch64.deb
+          tar -C "$ROOT" -czf "dist/${TAR_FILE}" bin/opencode lib/opencode-runtime
+          (cd dist && sha256sum -- *.deb *.tar.gz > SHA256SUMS.txt)
+          ls -lh dist/
+
+          printf 'DEB_FILE=%s\nTAR_FILE=%s\n' "$DEB_FILE" "$TAR_FILE" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opencode-termux-${{ env.TAG }}-aarch64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Write release notes
+        run: |
+          RELEASES_URL="https://github.com/${GITHUB_REPOSITORY}/releases"
+
+          install_cmd() {
+            printf 'curl -fsSL -o "${TMPDIR:-$PREFIX/tmp}/opencode.deb" %s && dpkg -i "${TMPDIR:-$PREFIX/tmp}/opencode.deb" && rm -f "${TMPDIR:-$PREFIX/tmp}/opencode.deb"' "$1"
+          }
+          sh_block() { printf '```sh\n%s\n```\n' "$1"; }
+
+          # Shared by the release notes, README and job summary.
+          cat > work/usage.md << EOF
+          ## Install
+
+          Latest release:
+
+          $(sh_block "$(install_cmd "${RELEASES_URL}/latest/download/opencode-latest-aarch64.deb")")
+
+          This version (\`${TAG}\`):
+
+          $(sh_block "$(install_cmd "${RELEASES_URL}/download/${TAG}/${DEB_FILE}")")
+
+          Manual: download [\`${DEB_FILE}\`](${RELEASES_URL}/download/${TAG}/${DEB_FILE}), then run:
+
+          $(sh_block "dpkg -i ${DEB_FILE}")
+
+          ## Uninstall
+
+          $(sh_block "dpkg -r opencode")
+
+          Optionally remove configuration and session data:
+
+          $(sh_block "rm -rf ~/.config/opencode ~/.local/share/opencode")
+          EOF
+
+          {
+            cat << EOF
+          Self-contained Termux (\`aarch64\`) package for [\`${UPSTREAM_REPO}\` \`${TAG}\`](https://github.com/${UPSTREAM_REPO}/releases/tag/${TAG}). No extra packages, \`proot\`, or root required.
+
+          EOF
+            cat work/usage.md
+            cat << EOF
+
+          ## Assets
+
+          - \`${DEB_FILE}\`: Termux package
+          - \`opencode-latest-aarch64.deb\`: fixed-name copy for latest URLs
+          - \`${TAR_FILE}\`: standalone archive (\`bin/\` and \`lib/\`)
+          - \`SHA256SUMS.txt\`: SHA-256 checksums
+
+          Includes patched \`musl\` ${MUSL_VERSION}, Alpine ${ALPINE_BRANCH} runtime libraries, CA certificates, and static \`ripgrep\` ${RIPGREP_VERSION}.
+          EOF
+          } > work/notes.md
+
+          cat work/usage.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish GitHub Release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "$RELEASE_TITLE" --notes-file work/notes.md
+          else
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" \
+              --title "$RELEASE_TITLE" --notes-file work/notes.md
+          fi
+
+      - name: Update README.md
+        if: env.UPDATE_README == 'true'
+        run: |
+          {
+            cat << EOF
+          # opencode-termux
+
+          Self-contained Termux (\`aarch64\`) builds of [\`${UPSTREAM_REPO}\`](https://github.com/${UPSTREAM_REPO}). No extra packages, \`proot\`, or root required. New upstream releases are checked hourly.
+
+          Latest build: [\`${TAG}\`](https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}), updated $(date -u '+%Y-%m-%d %H:%M UTC').
+
+          EOF
+            cat work/usage.md
+            cat << EOF
+
+          ## How it works
+
+          - Repackages upstream \`opencode-linux-arm64-musl.tar.gz\` without altering Bun's embedded module graph.
+          - Uses a patched \`musl\` ${MUSL_VERSION} loader for Termux DNS/hosts paths and self-reexec forwarding.
+          - Bundles Alpine ${ALPINE_BRANCH} \`libgcc\` and \`libstdc++\`, CA certificates, and \`ripgrep\` ${RIPGREP_VERSION} (fallback on \`PATH\`).
+          - Clears Termux's \`LD_PRELOAD\` and \`LD_LIBRARY_PATH\` in the launcher.
+          EOF
+          } > README.md
+
+      - name: Commit README.md
+        if: env.UPDATE_README == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add README.md
+          if git diff --cached --quiet; then
+            echo "README.md is already up to date."
+            exit 0
+          fi
+          OWNER_ID=$(gh api "/users/${GITHUB_REPOSITORY_OWNER}" --jq .id)
+          git config user.name "$GITHUB_REPOSITORY_OWNER"
+          git config user.email "${OWNER_ID}+${GITHUB_REPOSITORY_OWNER}@users.noreply.github.com"
+          git commit -m "docs: update README for ${TAG} [skip ci]"
+          git pull --rebase
+          git push
+
+      - name: Update repository description
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.REPO_ADMIN_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::REPO_ADMIN_TOKEN is not set; skipping description update."
+          else
+            gh repo edit "$GH_REPO" --description \
+              "Self-contained Termux (aarch64) builds of ${UPSTREAM_REPO}. No extra packages, proot, or root required. New upstream releases are checked hourly. Latest build: ${TAG}, updated $(date -u '+%Y-%m-%d %H:%M UTC')."
+          fi
