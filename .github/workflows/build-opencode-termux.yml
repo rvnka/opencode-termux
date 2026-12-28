@@ -19,7 +19,7 @@ on:
     - cron: "0 * * * *"
 
 concurrency:
-  group: build-termux
+  group: build-opencode-termux
 
 permissions:
   contents: read
