@@ -2,7 +2,7 @@
 
 Self-contained Termux (`aarch64`) builds of [`anomalyco/opencode`](https://github.com/anomalyco/opencode). No extra packages, `proot`, or root required. New upstream releases are checked hourly.
 
-Latest build: [`v2.6.7`](https://github.com/rvnka/opencode-termux/releases/tag/v2.6.7), updated 2026-12-28 16:22 UTC.
+Latest build: [`v2.7.0`](https://github.com/rvnka/opencode-termux/releases/tag/v2.7.0), updated 2026-12-29 10:47 UTC.
 
 ## Install
 
@@ -12,16 +12,16 @@ Latest release:
 curl -fsSL -o "${TMPDIR:-$PREFIX/tmp}/opencode.deb" https://github.com/rvnka/opencode-termux/releases/latest/download/opencode-latest-aarch64.deb && dpkg -i "${TMPDIR:-$PREFIX/tmp}/opencode.deb" && rm -f "${TMPDIR:-$PREFIX/tmp}/opencode.deb"
 ```
 
-This version (`v2.6.7`):
+This version (`v2.7.0`):
 
 ```sh
-curl -fsSL -o "${TMPDIR:-$PREFIX/tmp}/opencode.deb" https://github.com/rvnka/opencode-termux/releases/download/v2.6.7/opencode_2.6.7_aarch64.deb && dpkg -i "${TMPDIR:-$PREFIX/tmp}/opencode.deb" && rm -f "${TMPDIR:-$PREFIX/tmp}/opencode.deb"
+curl -fsSL -o "${TMPDIR:-$PREFIX/tmp}/opencode.deb" https://github.com/rvnka/opencode-termux/releases/download/v2.7.0/opencode_2.7.0_aarch64.deb && dpkg -i "${TMPDIR:-$PREFIX/tmp}/opencode.deb" && rm -f "${TMPDIR:-$PREFIX/tmp}/opencode.deb"
 ```
 
-Manual: download [`opencode_2.6.7_aarch64.deb`](https://github.com/rvnka/opencode-termux/releases/download/v2.6.7/opencode_2.6.7_aarch64.deb), then run:
+Manual: download [`opencode_2.7.0_aarch64.deb`](https://github.com/rvnka/opencode-termux/releases/download/v2.7.0/opencode_2.7.0_aarch64.deb), then run:
 
 ```sh
-dpkg -i opencode_2.6.7_aarch64.deb
+dpkg -i opencode_2.7.0_aarch64.deb
 ```
 
 ## Uninstall
