@@ -16,7 +16,10 @@ on:
         default: true
         type: boolean
   schedule:
-    - cron: "0 * * * *"
+    # 3 checks in the first 30 minutes of each hour: 30 / 3 = every 10 minutes, i.e. minutes 0, 10, 20 (stopping before minute 30).
+    # Multiple triggers cover runs GitHub delays/drops under load;
+    # idle checks take ~10s and skip the build when upstream has not released a new tag.
+    - cron: "0,10,20 * * * *"
 
 concurrency:
   group: build-opencode-termux
