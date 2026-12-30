@@ -2,7 +2,7 @@
 
 Self-contained Termux (`aarch64`) builds of [`anomalyco/opencode`](https://github.com/anomalyco/opencode). No extra packages, `proot`, or root required. New upstream releases are checked hourly.
 
-Latest build: [`v2.7.0`](https://github.com/rvnka/opencode-termux/releases/tag/v2.7.0), updated 2026-12-29 10:47 UTC.
+Latest build: [`v2.7.0`](https://github.com/rvnka/opencode-termux/releases/tag/v2.7.0), updated 2026-12-30 07:45 UTC.
 
 ## Install
 
